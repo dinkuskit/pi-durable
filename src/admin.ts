@@ -31,6 +31,8 @@ export interface PiDurableConnection {
     refresh?: string;
     expires?: number;
     apiKey?: string;
+    generation?: number;
+    refreshClaim?: { id: string; until: number };
   };
 }
 
@@ -44,6 +46,7 @@ export interface PendingOAuthSession {
   verifier?: string;
   intervalSeconds: number;
   createdAt: string;
+  generation?: number;
 }
 
 export interface ActiveTurn {
@@ -150,8 +153,7 @@ async function discoverSiteCollections(
   ];
 }
 
-async function loadConnection(ctx: PluginContext): Promise<PiDurableConnection | null> {
-  const raw = await ctx.settings.get("connection");
+function parseStoredConnection(raw: unknown): PiDurableConnection | null {
   if (typeof raw !== "string" || !raw) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<PiDurableConnection>;
@@ -186,23 +188,84 @@ async function loadConnection(ctx: PluginContext): Promise<PiDurableConnection |
   return null;
 }
 
-async function saveConnectionRecord(
+async function loadConnection(ctx: PluginContext): Promise<PiDurableConnection | null> {
+  return parseStoredConnection(await ctx.settings.get("connection"));
+}
+
+type ConnectionUpdate =
+  | { action: "write"; value: PiDurableConnection }
+  | { action: "keep" }
+  | { action: "abort" };
+
+async function persistConnection(
   ctx: PluginContext,
-  connection: PiDurableConnection,
-): Promise<void> {
-  const existing = await ctx.settings.getVersioned("connection");
-  await ctx.settings.compareAndSet(
-    "connection",
-    existing?.revision ?? null,
-    JSON.stringify(connection),
-  );
+  update: (current: PiDurableConnection | null) => ConnectionUpdate,
+): Promise<{ status: "written" | "kept"; connection: PiDurableConnection } | { status: "aborted" }> {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const existing = await ctx.settings.getVersioned<string>("connection");
+    const current = parseStoredConnection(existing?.value);
+    const decision = update(current);
+    if (decision.action === "abort") return { status: "aborted" };
+    if (decision.action === "keep") {
+      return current ? { status: "kept", connection: current } : { status: "aborted" };
+    }
+    if (current && JSON.stringify(current) === JSON.stringify(decision.value)) {
+      return { status: "kept", connection: current };
+    }
+    const written = await ctx.settings.compareAndSet(
+      "connection",
+      existing?.revision ?? null,
+      JSON.stringify(decision.value),
+    );
+    if (written.applied) return { status: "written", connection: decision.value };
+  }
+  return { status: "aborted" };
+}
+
+function asPendingSession(value: unknown): PendingOAuthSession | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const providerId = record.providerId;
+  const flow = record.flow;
+  if (
+    providerId !== "openai-codex" &&
+    providerId !== "anthropic" &&
+    providerId !== "xai" &&
+    providerId !== "meta"
+  ) {
+    return null;
+  }
+  if ((flow !== "device_code" && flow !== "pkce_code") || typeof record.verificationUri !== "string") {
+    return null;
+  }
+  if (!record.verificationUri.startsWith("https://")) return null;
+  return {
+    providerId,
+    flow,
+    verificationUri: record.verificationUri,
+    intervalSeconds: typeof record.intervalSeconds === "number" ? record.intervalSeconds : 5,
+    createdAt: typeof record.createdAt === "string" ? record.createdAt : new Date().toISOString(),
+    ...(typeof record.userCode === "string" ? { userCode: record.userCode } : {}),
+    ...(typeof record.deviceAuthId === "string" ? { deviceAuthId: record.deviceAuthId } : {}),
+    ...(typeof record.deviceCode === "string" ? { deviceCode: record.deviceCode } : {}),
+    ...(typeof record.verifier === "string" ? { verifier: record.verifier } : {}),
+    ...(typeof record.generation === "number" ? { generation: record.generation } : {}),
+  };
+}
+
+async function loadPendingVersioned(
+  ctx: PluginContext,
+): Promise<{ session: PendingOAuthSession; revision: string | null } | null> {
+  if (!ctx.kv) return null;
+  const row = await ctx.kv.getVersioned<unknown>("pending_oauth");
+  if (!row) return null;
+  const session = asPendingSession(row.value);
+  if (!session) return null;
+  return { session, revision: row.revision };
 }
 
 async function loadPendingOAuth(ctx: PluginContext): Promise<PendingOAuthSession | null> {
-  if (!ctx.kv) return null;
-  const raw = await ctx.kv.get("pending_oauth");
-  if (!raw || typeof raw !== "object") return null;
-  return raw as PendingOAuthSession;
+  return (await loadPendingVersioned(ctx))?.session ?? null;
 }
 
 const OPENAI_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -245,20 +308,408 @@ async function syncCredentialToWorker(
   providerId: string,
   authType: "oauth" | "api_key",
   credential: unknown,
-): Promise<void> {
+): Promise<boolean> {
   try {
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (connection.workerToken && connection.workerToken !== "default") {
       headers.authorization = `Bearer ${connection.workerToken}`;
     }
     const baseUrl = connection.workerUrl.replace(/\/+$/, "");
-    await pluginFetch(ctx, `${baseUrl}/auth/store`, {
+    const response = await pluginFetch(ctx, `${baseUrl}/auth/store`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ providerId, authType, credential }),
+      body: JSON.stringify({ providerId, authType, credential, writtenAt: Date.now() }),
     });
+    return response.ok;
   } catch {
     // Best-effort sync to Worker DO; encrypted settings remain authoritative.
+    return false;
+  }
+}
+
+const REFRESH_SKEW_MS = 30_000;
+const REFRESH_CLAIM_MS = 30_000;
+const META_KEY_LIFETIME_MS = 24 * 60 * 60 * 1000;
+
+function randomId(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return base64urlEncode(bytes);
+}
+
+async function readJsonObject(response: Response): Promise<Record<string, unknown> | null> {
+  try {
+    const parsed = (await response.json()) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function oauthErrorCode(body: Record<string, unknown> | null): string | undefined {
+  if (!body) return undefined;
+  const error = body.error;
+  if (typeof error === "string" && error.length > 0) return error;
+  if (error && typeof error === "object" && !Array.isArray(error)) {
+    const code = (error as Record<string, unknown>).code;
+    if (typeof code === "string" && code.length > 0) return code;
+  }
+  return undefined;
+}
+
+function devicePollKind(
+  providerId: PendingOAuthSession["providerId"],
+  status: number,
+  body: Record<string, unknown> | null,
+): "pending" | "terminal" | "retry" {
+  const code = oauthErrorCode(body);
+  if (
+    code === "authorization_pending" ||
+    code === "deviceauth_authorization_pending" ||
+    code === "slow_down"
+  ) {
+    return "pending";
+  }
+  if (providerId === "openai-codex" && (status === 403 || status === 404)) return "pending";
+  if (code === "access_denied" || code === "authorization_denied" || code === "expired_token") {
+    return "terminal";
+  }
+  return "retry";
+}
+
+function parseAnthropicAuthorization(input: string): { code?: string; state?: string } {
+  try {
+    const url = new URL(input);
+    const code = url.searchParams.get("code");
+    if (code) return { code, state: url.searchParams.get("state") ?? undefined };
+  } catch {
+    // Authorization paste is usually code#state rather than a URL.
+  }
+  if (input.includes("#")) {
+    const [code, state] = input.split("#", 2);
+    return { code: code || undefined, state: state || undefined };
+  }
+  if (input.includes("code=")) {
+    const params = new URLSearchParams(input);
+    return { code: params.get("code") ?? undefined, state: params.get("state") ?? undefined };
+  }
+  return { code: input };
+}
+
+type KvMutation<T> = T | "keep" | "delete";
+
+async function mutateKey<T>(
+  ctx: PluginContext,
+  key: string,
+  update: (current: T | null) => KvMutation<T>,
+): Promise<"stored" | "kept" | "deleted" | "unavailable"> {
+  const kv = ctx.kv;
+  if (!kv) return "unavailable";
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const row = await kv.getVersioned<T>(key);
+    const current = row ? row.value : null;
+    const revision = row?.revision ?? null;
+    const next = update(current);
+    if (next === "keep") return "kept";
+    if (next === "delete") {
+      if (!revision) return "deleted";
+      const removed = await kv.compareAndDelete(key, revision);
+      if (removed.applied) return "deleted";
+      continue;
+    }
+    const written = await kv.compareAndSet(key, revision, next);
+    if (written.applied) return "stored";
+  }
+  return "unavailable";
+}
+
+async function allocateGeneration(ctx: PluginContext): Promise<number> {
+  let issued = 0;
+  const result = await mutateKey<number>(ctx, "oauth_generation", current => {
+    const base = typeof current === "number" && Number.isFinite(current) ? current : 0;
+    issued = base + 1;
+    return issued;
+  });
+  return result === "stored" ? issued : Date.now();
+}
+
+async function deletePendingRevision(ctx: PluginContext, revision: string | null): Promise<void> {
+  if (!ctx.kv || !revision) return;
+  await ctx.kv.compareAndDelete("pending_oauth", revision);
+}
+
+async function beginOAuth(
+  ctx: PluginContext,
+  session: Omit<PendingOAuthSession, "generation">,
+): Promise<PendingOAuthSession | null> {
+  const next: PendingOAuthSession = { ...session, generation: await allocateGeneration(ctx) };
+  const stored = await mutateKey<PendingOAuthSession>(ctx, "pending_oauth", () => next);
+  return stored === "stored" ? next : null;
+}
+
+function authGeneration(auth: PiDurableConnection["subscriptionAuth"] | undefined): number {
+  return typeof auth?.generation === "number" && Number.isFinite(auth.generation) ? auth.generation : 0;
+}
+
+function withoutClaim(
+  auth: NonNullable<PiDurableConnection["subscriptionAuth"]>,
+): NonNullable<PiDurableConnection["subscriptionAuth"]> {
+  const next = { ...auth };
+  delete next.refreshClaim;
+  return next;
+}
+
+async function writeSubscription(
+  ctx: PluginContext,
+  fallback: PiDurableConnection,
+  auth: NonNullable<PiDurableConnection["subscriptionAuth"]>,
+  generation: number,
+): Promise<{ status: "stored" | "stale"; connection: PiDurableConnection } | { status: "failed" }> {
+  const nextAuth = withoutClaim({ ...auth, generation });
+  let stale = false;
+  const saved = await persistConnection(ctx, current => {
+    stale = false;
+    if (authGeneration(current?.subscriptionAuth) > generation) {
+      stale = true;
+      return { action: "keep" };
+    }
+    return { action: "write", value: { ...(current ?? fallback), subscriptionAuth: nextAuth } };
+  });
+  if (saved.status === "aborted") return { status: "failed" };
+  if (stale) return { status: "stale", connection: saved.connection };
+  return { status: "stored", connection: saved.connection };
+}
+
+function tokenCredential(
+  data: Record<string, unknown> | null,
+  fallbackRefresh = "",
+): { access: string; refresh: string; expires: number } | null {
+  if (!data || typeof data.access_token !== "string" || data.access_token.length === 0) return null;
+  const refresh =
+    typeof data.refresh_token === "string" && data.refresh_token.length > 0
+      ? data.refresh_token
+      : fallbackRefresh;
+  const expiresIn =
+    typeof data.expires_in === "number" && Number.isFinite(data.expires_in) && data.expires_in > 0
+      ? data.expires_in
+      : 3600;
+  return { access: data.access_token, refresh, expires: Date.now() + expiresIn * 1000 };
+}
+
+async function finishOAuth(
+  ctx: PluginContext,
+  connection: PiDurableConnection,
+  pending: PendingOAuthSession,
+  pendingRevision: string | null,
+  label: string,
+  credential: { access: string; refresh: string; expires: number },
+): Promise<{ status: "stored" | "stale" | "failed"; connection: PiDurableConnection }> {
+  const generation =
+    typeof pending.generation === "number" && Number.isFinite(pending.generation)
+      ? pending.generation
+      : await allocateGeneration(ctx);
+  const saved = await writeSubscription(
+    ctx,
+    connection,
+    {
+      providerId: pending.providerId,
+      authType: "oauth",
+      label,
+      connectedAt: new Date().toISOString().slice(0, 10),
+      access: credential.access,
+      refresh: credential.refresh,
+      expires: credential.expires,
+    },
+    generation,
+  );
+  if (saved.status !== "stored") {
+    return saved.status === "failed"
+      ? { status: "failed", connection }
+      : { status: "stale", connection: saved.connection };
+  }
+  await syncCredentialToWorker(ctx, saved.connection, pending.providerId, "oauth", {
+    type: "oauth",
+    access: credential.access,
+    refresh: credential.refresh,
+    expires: credential.expires,
+  });
+  await deletePendingRevision(ctx, pendingRevision);
+  return { status: "stored", connection: saved.connection };
+}
+
+function needsRefresh(auth: PiDurableConnection["subscriptionAuth"] | undefined): boolean {
+  if (!auth || auth.authType !== "oauth" || !auth.refresh || !auth.expires) return false;
+  return Date.now() >= auth.expires - REFRESH_SKEW_MS;
+}
+
+async function refreshFromProvider(
+  ctx: PluginContext,
+  providerId: string,
+  refreshToken: string,
+): Promise<{ access: string; refresh: string; expires: number } | null> {
+  if (providerId === "openai-codex") {
+    const response = await pluginFetch(ctx, "https://auth.openai.com/oauth/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: OPENAI_CLIENT_ID,
+        refresh_token: refreshToken,
+      }).toString(),
+    });
+    if (!response.ok) return null;
+    return tokenCredential(await readJsonObject(response), refreshToken);
+  }
+  if (providerId === "anthropic") {
+    const response = await pluginFetch(ctx, "https://platform.claude.com/v1/oauth/token", {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({
+        grant_type: "refresh_token",
+        client_id: ANTHROPIC_CLIENT_ID,
+        refresh_token: refreshToken,
+      }),
+    });
+    if (!response.ok) return null;
+    return tokenCredential(await readJsonObject(response), refreshToken);
+  }
+  if (providerId === "xai") {
+    const response = await pluginFetch(ctx, "https://auth.x.ai/oauth2/token", {
+      method: "POST",
+      headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: XAI_CLIENT_ID,
+        refresh_token: refreshToken,
+      }).toString(),
+    });
+    if (!response.ok) return null;
+    return tokenCredential(await readJsonObject(response), refreshToken);
+  }
+  if (providerId === "meta") {
+    const response = await pluginFetch(ctx, "https://api.meta.ai/muse-code/key", {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        authorization: `Bearer ${refreshToken}`,
+        "content-type": "application/json",
+        "x-api-version": "1.0.0",
+      },
+      body: "{}",
+    });
+    const data = await readJsonObject(response);
+    if (!response.ok || !data || typeof data.api_key !== "string" || data.api_key.length === 0) return null;
+    return { access: data.api_key, refresh: refreshToken, expires: Date.now() + META_KEY_LIFETIME_MS };
+  }
+  return null;
+}
+
+async function clearRefreshClaim(
+  ctx: PluginContext,
+  connection: PiDurableConnection,
+  claimId: string,
+): Promise<PiDurableConnection> {
+  const saved = await persistConnection(ctx, current => {
+    const auth = current?.subscriptionAuth;
+    if (!auth?.refreshClaim || auth.refreshClaim.id !== claimId) return { action: "keep" };
+    return { action: "write", value: { ...(current ?? connection), subscriptionAuth: withoutClaim(auth) } };
+  });
+  return saved.status === "aborted" ? connection : saved.connection;
+}
+
+async function ensureFreshSubscription(
+  ctx: PluginContext,
+  connection: PiDurableConnection,
+): Promise<{ connection: PiDurableConnection; error?: string }> {
+  if (!needsRefresh(connection.subscriptionAuth)) return { connection };
+  const claimId = randomId();
+  const until = Date.now() + REFRESH_CLAIM_MS;
+  let claimed = false;
+  let alreadyFresh = false;
+  const claim = await persistConnection(ctx, current => {
+    claimed = false;
+    alreadyFresh = false;
+    const base = current ?? connection;
+    const auth = base.subscriptionAuth;
+    if (!needsRefresh(auth) || !auth?.refresh) {
+      alreadyFresh = true;
+      return current ? { action: "keep" } : { action: "abort" };
+    }
+    if (auth.refreshClaim && auth.refreshClaim.until > Date.now() && auth.refreshClaim.id !== claimId) {
+      return { action: "keep" };
+    }
+    claimed = true;
+    return {
+      action: "write",
+      value: { ...base, subscriptionAuth: { ...auth, refreshClaim: { id: claimId, until } } },
+    };
+  });
+  if (claim.status === "aborted") {
+    return { connection, error: "Could not refresh the subscription token. Try again." };
+  }
+  if (!claimed || alreadyFresh) {
+    if (!needsRefresh(claim.connection.subscriptionAuth)) return { connection: claim.connection };
+    return { connection: claim.connection, error: "Subscription token is refreshing. Try again in a moment." };
+  }
+  const auth = claim.connection.subscriptionAuth;
+  if (!auth?.refresh) return { connection: claim.connection, error: "Subscription refresh token is missing." };
+  const previousRefresh = auth.refresh;
+  try {
+    const refreshed = await refreshFromProvider(ctx, auth.providerId, previousRefresh);
+    if (!refreshed) {
+      const cleared = await clearRefreshClaim(ctx, claim.connection, claimId);
+      if (auth.expires && Date.now() >= auth.expires) {
+        return { connection: cleared, error: "Subscription token expired and refresh failed. Sign in again." };
+      }
+      return { connection: cleared };
+    }
+    let rejected = false;
+    const saved = await persistConnection(ctx, current => {
+      rejected = false;
+      const base = current ?? claim.connection;
+      const currentAuth = base.subscriptionAuth;
+      if (!currentAuth) return { action: "abort" };
+      const ownsClaim = currentAuth.refreshClaim?.id === claimId;
+      const sameRefresh = currentAuth.refresh === previousRefresh;
+      if (!ownsClaim && !sameRefresh) {
+        rejected = true;
+        return { action: "keep" };
+      }
+      return {
+        action: "write",
+        value: {
+          ...base,
+          subscriptionAuth: withoutClaim({
+            ...currentAuth,
+            access: refreshed.access,
+            refresh: refreshed.refresh,
+            expires: refreshed.expires,
+          }),
+        },
+      };
+    });
+    if (saved.status === "aborted") {
+      return {
+        connection: claim.connection,
+        error: "Refreshed the subscription but could not store the new token. Sign in again if the next prompt fails.",
+      };
+    }
+    if (!rejected) {
+      await syncCredentialToWorker(ctx, saved.connection, auth.providerId, "oauth", {
+        type: "oauth",
+        access: refreshed.access,
+        refresh: refreshed.refresh,
+        expires: refreshed.expires,
+      });
+    }
+    return { connection: saved.connection };
+  } catch (err) {
+    const cleared = await clearRefreshClaim(ctx, claim.connection, claimId);
+    return {
+      connection: cleared,
+      error: `Subscription refresh failed: ${err instanceof Error ? err.message : String(err)}`,
+    };
   }
 }
 
@@ -324,13 +775,17 @@ async function executeModelTurn(
   prompt: string,
   collections: Array<{ slug: string; label: string }> = [],
 ): Promise<{ ok: boolean; reply: string }> {
-  const subAuth = connection.subscriptionAuth;
-  if (!subAuth) {
+  if (!connection.subscriptionAuth) {
     return {
       ok: true,
       reply: `Dispatched to Pi Durable DO (${connection.model}, ${connection.authorityMode}): "${prompt}"`,
     };
   }
+  const fresh = await ensureFreshSubscription(ctx, connection);
+  connection.subscriptionAuth = fresh.connection.subscriptionAuth;
+  if (fresh.error) return { ok: false, reply: fresh.error };
+  const subAuth = connection.subscriptionAuth;
+  if (!subAuth) return { ok: false, reply: "Subscription credentials are missing." };
   const token = subAuth.access || subAuth.apiKey;
   if (!token) {
     return {
@@ -347,42 +802,8 @@ async function executeModelTurn(
   const systemInstructions = `You are Pi Assistant inside an EmDash CMS store admin workspace. Active site collections: ${collectionSummary}. Enabled side-panel collections: ${connection.enabledCollections.join(", ")}. Authority mode: ${connection.authorityMode}. Respond concisely and helpfully.`;
 
   try {
-    if (subAuth.providerId === "openai-codex" || connection.model.startsWith("openai-codex/")) {
-      let activeToken = token;
-      if (
-        subAuth.authType === "oauth" &&
-        subAuth.refresh &&
-        subAuth.expires &&
-        Date.now() >= subAuth.expires - 30_000
-      ) {
-        const refreshResp = await pluginFetch(ctx, "https://auth.openai.com/oauth/token", {
-          method: "POST",
-          headers: { "content-type": "application/x-www-form-urlencoded" },
-          body: new URLSearchParams({
-            grant_type: "refresh_token",
-            client_id: OPENAI_CLIENT_ID,
-            refresh_token: subAuth.refresh,
-          }).toString(),
-        });
-        if (refreshResp.ok) {
-          const refreshData = (await refreshResp.json()) as {
-            access_token?: string;
-            refresh_token?: string;
-            expires_in?: number;
-          };
-          if (refreshData.access_token) {
-            activeToken = refreshData.access_token;
-            connection.subscriptionAuth = {
-              ...subAuth,
-              access: refreshData.access_token,
-              refresh: refreshData.refresh_token ?? subAuth.refresh,
-              expires: Date.now() + (refreshData.expires_in ?? 3600) * 1000,
-            };
-            await saveConnectionRecord(ctx, connection);
-          }
-        }
-      }
-
+    if (subAuth.providerId === "openai-codex") {
+      const activeToken = token;
       const accountId = extractOpenAIAccountId(activeToken);
       const preferredModel = connection.model.replace(/^[^/]+\//, "").replace(/:.*$/, "");
       const candidates = Array.from(
@@ -439,7 +860,7 @@ async function executeModelTurn(
       return { ok: false, reply: `OpenAI Codex error: ${lastErr}` };
     }
 
-    if (subAuth.providerId === "anthropic" || connection.model.startsWith("anthropic/")) {
+    if (subAuth.providerId === "anthropic") {
       const resp = await pluginFetch(ctx, "https://api.anthropic.com/v1/messages", {
         method: "POST",
         headers: {
@@ -467,7 +888,7 @@ async function executeModelTurn(
       };
     }
 
-    if (subAuth.providerId === "xai" || connection.model.startsWith("xai/")) {
+    if (subAuth.providerId === "xai") {
       const resp = await pluginFetch(ctx, "https://api.x.ai/v1/chat/completions", {
         method: "POST",
         headers: {
@@ -498,8 +919,8 @@ async function executeModelTurn(
   }
 
   return {
-    ok: true,
-    reply: `Dispatched to Pi Durable DO (${connection.model}, ${connection.authorityMode}): "${prompt}"`,
+    ok: false,
+    reply: `Pi Durable has no live turn path for ${subAuth.providerId}. The prompt was not sent.`,
   };
 }
 
@@ -1148,16 +1569,20 @@ export async function piDurableAdmin(
       authorityMode,
       enabledCollections,
     };
-    const existing = await ctx.settings.getVersioned("connection");
-    await ctx.settings.compareAndSet(
-      "connection",
-      existing?.revision ?? null,
-      JSON.stringify(nextConnection),
-    );
+    const saved = await persistConnection(ctx, current => ({
+      action: "write",
+      value: {
+        ...nextConnection,
+        ...(current?.subscriptionAuth ? { subscriptionAuth: current.subscriptionAuth } : {}),
+      },
+    }));
+    if (saved.status === "aborted") {
+      return setupPage(true, collections, "The connection changed while saving. Reload and try again.");
+    }
     const proposals = await loadProposals(ctx);
     const activeTurn = await loadActiveTurn(ctx);
     return workspacePage(
-      nextConnection,
+      saved.connection,
       collections,
       proposals,
       activeTurn,
@@ -1182,12 +1607,14 @@ export async function piDurableAdmin(
 
   const proposals = await loadProposals(ctx);
   let activeTurn = await loadActiveTurn(ctx);
-  const pendingOAuth = await loadPendingOAuth(ctx);
+  const pendingState = await loadPendingVersioned(ctx);
+  const pendingOAuth = pendingState?.session ?? null;
 
   if (event.type === "block_action" && event.action_id === "cancel_oauth" && isAdmin) {
-    if (ctx.kv) {
-      await ctx.kv.delete("pending_oauth");
+    if (pendingState?.revision && ctx.kv) {
+      await ctx.kv.compareAndDelete("pending_oauth", pendingState.revision);
     }
+    const remainingOAuth = await loadPendingOAuth(ctx);
     return workspacePage(
       connection,
       collections,
@@ -1195,8 +1622,13 @@ export async function piDurableAdmin(
       activeTurn,
       isAdmin,
       undefined,
-      { type: "info", message: "Cancelled pending OAuth sign-in." },
-      null,
+      {
+        type: "info",
+        message: remainingOAuth
+          ? "A newer sign-in is still in progress."
+          : "Cancelled pending OAuth sign-in.",
+      },
+      remainingOAuth,
       1,
     );
   }
@@ -1225,8 +1657,19 @@ export async function piDurableAdmin(
         intervalSeconds: Number(json.interval) || 5,
         createdAt: new Date().toISOString(),
       };
-      if (ctx.kv) {
-        await ctx.kv.set("pending_oauth", nextOAuth);
+      const storedOAuth = await beginOAuth(ctx, nextOAuth);
+      if (!storedOAuth) {
+        return workspacePage(
+          connection,
+          collections,
+          proposals,
+          activeTurn,
+          isAdmin,
+          undefined,
+          { type: "error", message: "Could not store the OAuth sign-in session. Try again." },
+          pendingOAuth,
+          1,
+        );
       }
       return workspacePage(
         connection,
@@ -1293,8 +1736,19 @@ export async function piDurableAdmin(
         intervalSeconds: json.interval ?? 5,
         createdAt: new Date().toISOString(),
       };
-      if (ctx.kv) {
-        await ctx.kv.set("pending_oauth", nextOAuth);
+      const storedOAuth = await beginOAuth(ctx, nextOAuth);
+      if (!storedOAuth) {
+        return workspacePage(
+          connection,
+          collections,
+          proposals,
+          activeTurn,
+          isAdmin,
+          undefined,
+          { type: "error", message: "Could not store the OAuth sign-in session. Try again." },
+          pendingOAuth,
+          1,
+        );
       }
       return workspacePage(
         connection,
@@ -1360,8 +1814,19 @@ export async function piDurableAdmin(
         intervalSeconds: json.interval ?? 5,
         createdAt: new Date().toISOString(),
       };
-      if (ctx.kv) {
-        await ctx.kv.set("pending_oauth", nextOAuth);
+      const storedOAuth = await beginOAuth(ctx, nextOAuth);
+      if (!storedOAuth) {
+        return workspacePage(
+          connection,
+          collections,
+          proposals,
+          activeTurn,
+          isAdmin,
+          undefined,
+          { type: "error", message: "Could not store the OAuth sign-in session. Try again." },
+          pendingOAuth,
+          1,
+        );
       }
       return workspacePage(
         connection,
@@ -1416,8 +1881,19 @@ export async function piDurableAdmin(
       intervalSeconds: 0,
       createdAt: new Date().toISOString(),
     };
-    if (ctx.kv) {
-      await ctx.kv.set("pending_oauth", nextOAuth);
+    const storedOAuth = await beginOAuth(ctx, nextOAuth);
+    if (!storedOAuth) {
+      return workspacePage(
+        connection,
+        collections,
+        proposals,
+        activeTurn,
+        isAdmin,
+        undefined,
+        { type: "error", message: "Could not store the OAuth sign-in session. Try again." },
+        pendingOAuth,
+        1,
+      );
     }
     return workspacePage(
       connection,
@@ -1436,7 +1912,7 @@ export async function piDurableAdmin(
   }
 
   if (event.type === "block_action" && event.action_id === "poll_oauth_device" && isAdmin) {
-    if (!pendingOAuth) {
+    if (!pendingState) {
       return workspacePage(
         connection,
         collections,
@@ -1449,250 +1925,183 @@ export async function piDurableAdmin(
         1,
       );
     }
-    if (pendingOAuth.providerId === "openai-codex") {
-      const pollResp = await pluginFetch(ctx, "https://auth.openai.com/api/accounts/deviceauth/token", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          device_auth_id: pendingOAuth.deviceAuthId,
-          user_code: pendingOAuth.userCode,
-        }),
-      });
-      if (!pollResp.ok) {
-        return workspacePage(
-          connection,
-          collections,
-          proposals,
-          activeTurn,
-          isAdmin,
-          undefined,
-          {
-            type: "info",
-            message:
+    const pending = pendingState.session;
+    const pendingRevision = pendingState.revision;
+    const oauthError = async (message: string, clear: boolean): Promise<BlockResponse> => {
+      if (clear) await deletePendingRevision(ctx, pendingRevision);
+      return workspacePage(
+        connection,
+        collections,
+        proposals,
+        activeTurn,
+        isAdmin,
+        undefined,
+        { type: "error", message },
+        clear ? null : pending,
+        1,
+      );
+    };
+    const stillWaiting = (message: string): BlockResponse =>
+      workspacePage(
+        connection,
+        collections,
+        proposals,
+        activeTurn,
+        isAdmin,
+        undefined,
+        { type: "info", message },
+        pending,
+        1,
+      );
+    try {
+      let credential: { access: string; refresh: string; expires: number } | null = null;
+      let label = "";
+      if (pending.providerId === "openai-codex") {
+        const pollResp = await pluginFetch(ctx, "https://auth.openai.com/api/accounts/deviceauth/token", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            device_auth_id: pending.deviceAuthId,
+            user_code: pending.userCode,
+          }),
+        });
+        const pollBody = await readJsonObject(pollResp);
+        if (!pollResp.ok) {
+          const kind = devicePollKind(pending.providerId, pollResp.status, pollBody);
+          if (kind === "pending") {
+            return stillWaiting(
               "Still waiting for browser approval on auth.openai.com/codex/device — approve in your browser, then click 'Complete OAuth Sign-In' again.",
+            );
+          }
+          return oauthError(
+            kind === "terminal"
+              ? "OpenAI sign-in was denied or the device code expired. Start sign-in again."
+              : `OpenAI device check failed (HTTP ${pollResp.status}).`,
+            kind === "terminal",
+          );
+        }
+        const code = pollBody?.authorization_code;
+        const verifier = pollBody?.code_verifier;
+        if (typeof code !== "string" || code.length === 0 || typeof verifier !== "string" || verifier.length === 0) {
+          return oauthError("OpenAI device approval response was incomplete.", false);
+        }
+        const tokenResp = await pluginFetch(ctx, "https://auth.openai.com/oauth/token", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            client_id: OPENAI_CLIENT_ID,
+            code,
+            code_verifier: verifier,
+            redirect_uri: "https://auth.openai.com/deviceauth/callback",
+          }).toString(),
+        });
+        const tokenBody = await readJsonObject(tokenResp);
+        if (!tokenResp.ok) return oauthError(`OpenAI token exchange failed (${tokenResp.status}).`, false);
+        credential = tokenCredential(tokenBody);
+        if (!credential) return oauthError("OpenAI token response did not include an access token.", false);
+        label = "OpenAI (ChatGPT Plus/Pro)";
+      } else if (pending.providerId === "xai" || pending.providerId === "meta") {
+        const tokenUrl =
+          pending.providerId === "xai"
+            ? "https://auth.x.ai/oauth2/token"
+            : "https://auth.meta.com/oidc/device/token/";
+        const clientId = pending.providerId === "xai" ? XAI_CLIENT_ID : MUSE_CLIENT_ID;
+        const tokenResp = await pluginFetch(ctx, tokenUrl, {
+          method: "POST",
+          headers: {
+            accept: "application/json",
+            "content-type": "application/x-www-form-urlencoded",
           },
-          pendingOAuth,
-          1,
+          body: new URLSearchParams({
+            grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+            client_id: clientId,
+            device_code: pending.deviceCode ?? "",
+          }).toString(),
+        });
+        const tokenBody = await readJsonObject(tokenResp);
+        if (!tokenResp.ok) {
+          const kind = devicePollKind(pending.providerId, tokenResp.status, tokenBody);
+          const name = pending.providerId === "xai" ? "xAI" : "Meta Muse";
+          if (kind === "pending") {
+            return stillWaiting(
+              pending.providerId === "xai"
+                ? "Still waiting for xAI browser approval — complete sign-in in your browser, then click 'Complete OAuth Sign-In' again."
+                : "Still waiting for Meta Muse browser approval — approve in your browser, then click 'Complete OAuth Sign-In' again.",
+            );
+          }
+          return oauthError(
+            kind === "terminal"
+              ? `${name} sign-in was denied or the device code expired. Start sign-in again.`
+              : `${name} sign-in could not be completed (HTTP ${tokenResp.status}).`,
+            kind === "terminal",
+          );
+        }
+        credential = tokenCredential(tokenBody);
+        if (!credential) return oauthError("The token response did not include an access token.", false);
+        if (pending.providerId === "meta") {
+          const identity = credential.access;
+          const mintResp = await pluginFetch(ctx, "https://api.meta.ai/muse-code/key", {
+            method: "POST",
+            headers: {
+              accept: "application/json",
+              authorization: `Bearer ${identity}`,
+              "content-type": "application/json",
+              "x-api-version": "1.0.0",
+            },
+            body: "{}",
+          });
+          const mintBody = await readJsonObject(mintResp);
+          const apiKey = mintBody?.api_key;
+          if (!mintResp.ok || typeof apiKey !== "string" || apiKey.length === 0) {
+            return oauthError("Meta did not issue a model API key. The device session is still active.", false);
+          }
+          credential = { access: apiKey, refresh: identity, expires: Date.now() + META_KEY_LIFETIME_MS };
+        }
+        label = pending.providerId === "xai" ? "xAI (SuperGrok / X Premium)" : "Meta (Muse Account)";
+      } else {
+        return oauthError("This sign-in session is not a device-code flow.", false);
+      }
+      if (!credential) return oauthError("The token response did not include an access token.", false);
+      const finished = await finishOAuth(ctx, connection, pending, pendingRevision, label, credential);
+      if (finished.status !== "stored") {
+        return oauthError(
+          finished.status === "stale"
+            ? "A newer sign-in replaced this attempt."
+            : "Could not store the OAuth token. Try completing sign-in again.",
+          false,
         );
       }
-      const pollJson = (await pollResp.json()) as {
-        authorization_code?: string;
-        code_verifier?: string;
-      };
-      const tokenResp = await pluginFetch(ctx, "https://auth.openai.com/oauth/token", {
-        method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          grant_type: "authorization_code",
-          client_id: OPENAI_CLIENT_ID,
-          code: pollJson.authorization_code ?? "",
-          code_verifier: pollJson.code_verifier ?? "",
-          redirect_uri: "https://auth.openai.com/deviceauth/callback",
-        }).toString(),
-      });
-      if (!tokenResp.ok) {
-        return workspacePage(
-          connection,
-          collections,
-          proposals,
-          activeTurn,
-          isAdmin,
-          undefined,
-          { type: "error", message: `OpenAI token exchange failed (${tokenResp.status}).` },
-          pendingOAuth,
-          1,
-        );
-      }
-      const tokenData = (await tokenResp.json()) as {
-        access_token?: string;
-        refresh_token?: string;
-        expires_in?: number;
-      };
-      const credential = {
-        type: "oauth",
-        access: tokenData.access_token ?? "",
-        refresh: tokenData.refresh_token ?? "",
-        expires: Date.now() + (tokenData.expires_in ?? 3600) * 1000,
-      };
-      const updated: PiDurableConnection = {
-        ...connection,
-        subscriptionAuth: {
-          providerId: "openai-codex",
-          authType: "oauth",
-          label: "OpenAI (ChatGPT Plus/Pro)",
-          connectedAt: new Date().toISOString().slice(0, 10),
-          access: credential.access,
-          refresh: credential.refresh,
-          expires: credential.expires,
-        },
-      };
-      await saveConnectionRecord(ctx, updated);
-      await syncCredentialToWorker(ctx, updated, "openai-codex", "oauth", credential);
-      if (ctx.kv) await ctx.kv.delete("pending_oauth");
+      const success =
+        pending.providerId === "openai-codex"
+          ? "Signed in with OpenAI (ChatGPT Plus/Pro) and cached encrypted OAuth token!"
+          : pending.providerId === "xai"
+            ? "Signed in with xAI (SuperGrok) and cached encrypted OAuth token!"
+            : "Signed in with Meta Muse and cached encrypted OAuth token!";
       return workspacePage(
-        updated,
+        finished.connection,
         collections,
         proposals,
         activeTurn,
         isAdmin,
         undefined,
-        {
-          type: "success",
-          message: "Signed in with OpenAI (ChatGPT Plus/Pro) and cached encrypted OAuth token!",
-        },
+        { type: "success", message: success },
         null,
         0,
       );
-    }
-
-    if (pendingOAuth.providerId === "xai") {
-      const tokenResp = await pluginFetch(ctx, "https://auth.x.ai/oauth2/token", {
-        method: "POST",
-        headers: {
-          accept: "application/json",
-          "content-type": "application/x-www-form-urlencoded",
-        },
-        body: new URLSearchParams({
-          grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-          client_id: XAI_CLIENT_ID,
-          device_code: pendingOAuth.deviceCode ?? "",
-        }).toString(),
-      });
-      if (!tokenResp.ok) {
-        return workspacePage(
-          connection,
-          collections,
-          proposals,
-          activeTurn,
-          isAdmin,
-          undefined,
-          {
-            type: "info",
-            message:
-              "Still waiting for xAI browser approval — complete sign-in in your browser, then click 'Complete OAuth Sign-In' again.",
-          },
-          pendingOAuth,
-          1,
-        );
-      }
-      const tokenData = (await tokenResp.json()) as {
-        access_token?: string;
-        refresh_token?: string;
-        expires_in?: number;
-      };
-      const credential = {
-        type: "oauth",
-        access: tokenData.access_token ?? "",
-        refresh: tokenData.refresh_token ?? "",
-        expires: Date.now() + (tokenData.expires_in ?? 3600) * 1000,
-      };
-      const updated: PiDurableConnection = {
-        ...connection,
-        subscriptionAuth: {
-          providerId: "xai",
-          authType: "oauth",
-          label: "xAI (SuperGrok / X Premium)",
-          connectedAt: new Date().toISOString().slice(0, 10),
-          access: credential.access,
-          refresh: credential.refresh,
-          expires: credential.expires,
-        },
-      };
-      await saveConnectionRecord(ctx, updated);
-      await syncCredentialToWorker(ctx, updated, "xai", "oauth", credential);
-      if (ctx.kv) await ctx.kv.delete("pending_oauth");
-      return workspacePage(
-        updated,
-        collections,
-        proposals,
-        activeTurn,
-        isAdmin,
-        undefined,
-        {
-          type: "success",
-          message: "Signed in with xAI (SuperGrok) and cached encrypted OAuth token!",
-        },
-        null,
-        0,
-      );
-    }
-
-    if (pendingOAuth.providerId === "meta") {
-      const tokenResp = await pluginFetch(ctx, "https://auth.meta.com/oidc/device/token/", {
-        method: "POST",
-        headers: {
-          accept: "application/json",
-          "content-type": "application/x-www-form-urlencoded",
-        },
-        body: new URLSearchParams({
-          grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-          client_id: MUSE_CLIENT_ID,
-          device_code: pendingOAuth.deviceCode ?? "",
-        }).toString(),
-      });
-      if (!tokenResp.ok) {
-        return workspacePage(
-          connection,
-          collections,
-          proposals,
-          activeTurn,
-          isAdmin,
-          undefined,
-          {
-            type: "info",
-            message:
-              "Still waiting for Meta Muse browser approval — approve in your browser, then click 'Complete OAuth Sign-In' again.",
-          },
-          pendingOAuth,
-          1,
-        );
-      }
-      const tokenData = (await tokenResp.json()) as {
-        access_token?: string;
-        refresh_token?: string;
-        expires_in?: number;
-      };
-      const credential = {
-        type: "oauth",
-        access: tokenData.access_token ?? "",
-        refresh: tokenData.refresh_token ?? "",
-        expires: Date.now() + (tokenData.expires_in ?? 3600) * 1000,
-      };
-      const updated: PiDurableConnection = {
-        ...connection,
-        subscriptionAuth: {
-          providerId: "meta",
-          authType: "oauth",
-          label: "Meta (Muse Account)",
-          connectedAt: new Date().toISOString().slice(0, 10),
-          access: credential.access,
-          refresh: credential.refresh,
-          expires: credential.expires,
-        },
-      };
-      await saveConnectionRecord(ctx, updated);
-      await syncCredentialToWorker(ctx, updated, "meta", "oauth", credential);
-      if (ctx.kv) await ctx.kv.delete("pending_oauth");
-      return workspacePage(
-        updated,
-        collections,
-        proposals,
-        activeTurn,
-        isAdmin,
-        undefined,
-        {
-          type: "success",
-          message: "Signed in with Meta Muse and cached encrypted OAuth token!",
-        },
-        null,
-        0,
-      );
+    } catch (err) {
+      return oauthError(`OAuth sign-in failed: ${err instanceof Error ? err.message : String(err)}`, false);
     }
   }
 
   if (event.type === "form_submit" && event.action_id === "complete_anthropic_oauth" && isAdmin) {
-    const rawCode = cleanText(event.values.authorizationCode, 600);
-    if (!rawCode || !pendingOAuth || pendingOAuth.providerId !== "anthropic") {
+    const rawCode = cleanText(event.values.authorizationCode, 2000);
+    if (
+      !rawCode ||
+      !pendingState ||
+      pendingState.session.providerId !== "anthropic" ||
+      !pendingState.session.verifier
+    ) {
       return workspacePage(
         connection,
         collections,
@@ -1705,22 +2114,8 @@ export async function piDurableAdmin(
         1,
       );
     }
-    const [code, state] = rawCode.includes("#")
-      ? rawCode.split("#", 2)
-      : [rawCode, pendingOAuth.verifier ?? ""];
-    const tokenResp = await pluginFetch(ctx, "https://platform.claude.com/v1/oauth/token", {
-      method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify({
-        grant_type: "authorization_code",
-        client_id: ANTHROPIC_CLIENT_ID,
-        code,
-        state: state || pendingOAuth.verifier,
-        redirect_uri: "https://platform.claude.com/oauth/code/callback",
-        code_verifier: pendingOAuth.verifier,
-      }),
-    });
-    if (!tokenResp.ok) {
+    const parsed = parseAnthropicAuthorization(rawCode);
+    if (!parsed.code) {
       return workspacePage(
         connection,
         collections,
@@ -1728,56 +2123,130 @@ export async function piDurableAdmin(
         activeTurn,
         isAdmin,
         undefined,
-        { type: "error", message: `Anthropic token exchange failed (HTTP ${tokenResp.status}).` },
+        { type: "error", message: "Paste the code#state string shown by Anthropic." },
         pendingOAuth,
         1,
       );
     }
-    const tokenData = (await tokenResp.json()) as {
-      access_token?: string;
-      refresh_token?: string;
-      expires_in?: number;
-    };
-    const credential = {
-      type: "oauth",
-      access: tokenData.access_token ?? "",
-      refresh: tokenData.refresh_token ?? "",
-      expires: Date.now() + (tokenData.expires_in ?? 3600) * 1000,
-    };
-    const updated: PiDurableConnection = {
-      ...connection,
-      subscriptionAuth: {
-        providerId: "anthropic",
-        authType: "oauth",
-        label: "Anthropic (Claude Pro/Max)",
-        connectedAt: new Date().toISOString().slice(0, 10),
-        access: credential.access,
-        refresh: credential.refresh,
-        expires: credential.expires,
-      },
-    };
-    await saveConnectionRecord(ctx, updated);
-    await syncCredentialToWorker(ctx, updated, "anthropic", "oauth", credential);
-    if (ctx.kv) await ctx.kv.delete("pending_oauth");
-    return workspacePage(
-      updated,
-      collections,
-      proposals,
-      activeTurn,
-      isAdmin,
-      undefined,
-      {
-        type: "success",
-        message: "Signed in with Anthropic (Claude Pro/Max) and cached encrypted OAuth token!",
-      },
-      null,
-      0,
-    );
+    if (parsed.state && parsed.state !== pendingState.session.verifier) {
+      return workspacePage(
+        connection,
+        collections,
+        proposals,
+        activeTurn,
+        isAdmin,
+        undefined,
+        {
+          type: "error",
+          message: "OAuth state mismatch. Restart Claude sign-in and paste the code from this attempt.",
+        },
+        pendingOAuth,
+        1,
+      );
+    }
+    try {
+      const tokenResp = await pluginFetch(ctx, "https://platform.claude.com/v1/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({
+          grant_type: "authorization_code",
+          client_id: ANTHROPIC_CLIENT_ID,
+          code: parsed.code,
+          state: parsed.state || pendingState.session.verifier,
+          redirect_uri: "https://platform.claude.com/oauth/code/callback",
+          code_verifier: pendingState.session.verifier,
+        }),
+      });
+      const tokenBody = await readJsonObject(tokenResp);
+      if (!tokenResp.ok) {
+        return workspacePage(
+          connection,
+          collections,
+          proposals,
+          activeTurn,
+          isAdmin,
+          undefined,
+          { type: "error", message: `Anthropic token exchange failed (HTTP ${tokenResp.status}).` },
+          pendingOAuth,
+          1,
+        );
+      }
+      const credential = tokenCredential(tokenBody);
+      if (!credential) {
+        return workspacePage(
+          connection,
+          collections,
+          proposals,
+          activeTurn,
+          isAdmin,
+          undefined,
+          { type: "error", message: "Anthropic token response did not include an access token." },
+          pendingOAuth,
+          1,
+        );
+      }
+      const finished = await finishOAuth(
+        ctx,
+        connection,
+        pendingState.session,
+        pendingState.revision,
+        "Anthropic (Claude Pro/Max)",
+        credential,
+      );
+      if (finished.status !== "stored") {
+        return workspacePage(
+          connection,
+          collections,
+          proposals,
+          activeTurn,
+          isAdmin,
+          undefined,
+          {
+            type: "error",
+            message:
+              finished.status === "stale"
+                ? "A newer sign-in replaced this attempt."
+                : "Could not store the Anthropic OAuth token. Try again.",
+          },
+          pendingOAuth,
+          1,
+        );
+      }
+      return workspacePage(
+        finished.connection,
+        collections,
+        proposals,
+        activeTurn,
+        isAdmin,
+        undefined,
+        {
+          type: "success",
+          message: "Signed in with Anthropic (Claude Pro/Max) and cached encrypted OAuth token!",
+        },
+        null,
+        0,
+      );
+    } catch (err) {
+      return workspacePage(
+        connection,
+        collections,
+        proposals,
+        activeTurn,
+        isAdmin,
+        undefined,
+        {
+          type: "error",
+          message: `Anthropic token exchange failed: ${err instanceof Error ? err.message : String(err)}`,
+        },
+        pendingOAuth,
+        1,
+      );
+    }
   }
 
   if (event.type === "form_submit" && event.action_id === "save_subscription_key" && isAdmin) {
     const providerId = cleanText(event.values.providerId, 60) ?? "openai-codex";
-    const apiKey = cleanText(event.values.apiKey, 600);
+    const apiKey = cleanText(event.values.apiKey, 2000);
     if (!apiKey) {
       return workspacePage(
         connection,
@@ -1791,23 +2260,44 @@ export async function piDurableAdmin(
         1,
       );
     }
-    const updated: PiDurableConnection = {
-      ...connection,
-      subscriptionAuth: {
+    const generation = await allocateGeneration(ctx);
+    const saved = await writeSubscription(
+      ctx,
+      connection,
+      {
         providerId,
         authType: "api_key",
         label: providerId,
         connectedAt: new Date().toISOString().slice(0, 10),
         apiKey,
       },
-    };
-    await saveConnectionRecord(ctx, updated);
-    await syncCredentialToWorker(ctx, updated, providerId, "api_key", {
+      generation,
+    );
+    if (saved.status !== "stored") {
+      return workspacePage(
+        saved.status === "stale" ? saved.connection : connection,
+        collections,
+        proposals,
+        activeTurn,
+        isAdmin,
+        undefined,
+        {
+          type: "error",
+          message:
+            saved.status === "stale"
+              ? "A newer subscription replaced this key."
+              : "Could not store the subscription key. Try again.",
+        },
+        pendingOAuth,
+        1,
+      );
+    }
+    const synced = await syncCredentialToWorker(ctx, saved.connection, providerId, "api_key", {
       type: "api_key",
       key: apiKey,
     });
     return workspacePage(
-      updated,
+      saved.connection,
       collections,
       proposals,
       activeTurn,
@@ -1815,7 +2305,9 @@ export async function piDurableAdmin(
       undefined,
       {
         type: "success",
-        message: `Saved ${providerId} credential and synced to your Pi Durable Worker.`,
+        message: synced
+          ? `Saved ${providerId} credential and synced to your Pi Durable Worker.`
+          : `Saved ${providerId} credential locally, but the Worker did not accept the sync.`,
       },
       null,
       1,
@@ -1826,14 +2318,17 @@ export async function piDurableAdmin(
     const enabledCollections = Array.isArray(event.values.enabledCollections)
       ? event.values.enabledCollections.filter((item): item is string => typeof item === "string")
       : collections.filter(col => event.values[`col_${col.slug}`] === true).map(col => col.slug);
-    const updated: PiDurableConnection = { ...connection, enabledCollections };
-    const existing = await ctx.settings.getVersioned("connection");
-    await ctx.settings.compareAndSet(
-      "connection",
-      existing?.revision ?? null,
-      JSON.stringify(updated),
-    );
-    return workspacePage(updated, collections, proposals, activeTurn, isAdmin, undefined, {
+    const saved = await persistConnection(ctx, current => {
+      if (!current) return { action: "abort" };
+      return { action: "write", value: { ...current, enabledCollections } };
+    });
+    if (saved.status === "aborted") {
+      return workspacePage(connection, collections, proposals, activeTurn, isAdmin, undefined, {
+        type: "error",
+        message: "Could not update enabled collections because the connection changed. Reload and try again.",
+      });
+    }
+    return workspacePage(saved.connection, collections, proposals, activeTurn, isAdmin, undefined, {
       type: "success",
       message: "Updated enabled editor collections.",
     });
@@ -1844,10 +2339,11 @@ export async function piDurableAdmin(
     (event.action_id === "approve_proposal" || event.action_id === "reject_proposal")
   ) {
     const proposalId = cleanText(event.value, 120);
-    const remaining = proposals.filter(item => item.proposalId !== proposalId);
-    if (ctx.kv) {
-      await ctx.kv.set("pending_proposals", remaining);
-    }
+    await mutateKey<PendingProposal[]>(ctx, "pending_proposals", current => {
+      const list = Array.isArray(current) ? current : [];
+      return list.filter(item => item.proposalId !== proposalId);
+    });
+    const remaining = await loadProposals(ctx);
     const verb = event.action_id === "approve_proposal" ? "Approved" : "Rejected";
     return workspacePage(connection, collections, remaining, activeTurn, isAdmin, undefined, {
       type: "success",
@@ -1857,15 +2353,21 @@ export async function piDurableAdmin(
 
   if (event.type === "form_submit" && event.action_id === "steer_agent" && activeTurn) {
     const steerMessage = cleanText(event.values.steerMessage, 500);
+    const seenId = activeTurn.turnId;
     if (steerMessage) {
-      activeTurn = {
+      const steered: ActiveTurn = {
         ...activeTurn,
         status: "steered",
         lastUpdate: `Steered mid-task (whenBusy: steer): "${steerMessage}"`,
       };
-      if (ctx.kv) {
-        await ctx.kv.set("active_turn", activeTurn);
-      }
+      let applied = false;
+      await mutateKey<ActiveTurn>(ctx, "active_turn", current => {
+        applied = false;
+        if (!current || current.turnId !== seenId) return "keep";
+        applied = true;
+        return steered;
+      });
+      activeTurn = applied ? steered : ((await loadActiveTurn(ctx)) ?? activeTurn);
     }
     return workspacePage(
       connection,
@@ -1882,18 +2384,26 @@ export async function piDurableAdmin(
   }
 
   if (event.type === "block_action" && event.action_id === "check_status") {
-    if (ctx.kv) {
-      await ctx.kv.delete("active_turn");
-    }
+    const seenId = activeTurn?.turnId;
+    let cleared = false;
+    await mutateKey<ActiveTurn>(ctx, "active_turn", current => {
+      cleared = false;
+      if (!current || current.turnId !== seenId) return "keep";
+      cleared = true;
+      return "delete";
+    });
+    const remaining = cleared ? null : await loadActiveTurn(ctx);
     return workspacePage(
       connection,
       collections,
       proposals,
-      null,
+      remaining,
       isAdmin,
-      activeTurn
+      cleared && activeTurn
         ? `Completed task "${activeTurn.prompt}" (${activeTurn.lastUpdate}).`
-        : "No active task is currently running.",
+        : remaining
+          ? remaining.lastUpdate
+          : "No active task is currently running.",
     );
   }
 
@@ -1909,26 +2419,45 @@ export async function piDurableAdmin(
         "Enter a prompt for your Pi Durable assistant.",
       );
     }
+    const turnId = `turn_${randomId()}`;
     const result = await executeModelTurn(ctx, connection, prompt, collections);
     const turn: ActiveTurn = {
-      turnId: `turn_${Date.now()}`,
+      turnId,
       prompt,
       status: "running",
       lastUpdate: result.reply,
     };
-    if (ctx.kv) {
-      await ctx.kv.set("active_turn", turn);
+    if (!result.ok) {
+      return workspacePage(
+        connection,
+        collections,
+        proposals,
+        activeTurn,
+        isAdmin,
+        result.reply,
+        { type: "info", message: result.reply },
+      );
     }
+    let superseded = false;
+    await mutateKey<ActiveTurn>(ctx, "active_turn", current => {
+      superseded = false;
+      if (current && current.turnId !== turnId) {
+        superseded = true;
+        return "keep";
+      }
+      return turn;
+    });
+    const visibleTurn = superseded ? ((await loadActiveTurn(ctx)) ?? activeTurn) : turn;
     return workspacePage(
       connection,
       collections,
       proposals,
-      turn,
+      visibleTurn,
       isAdmin,
       result.reply,
-      result.ok
-        ? { type: "success", message: "Pi Assistant responded." }
-        : { type: "info", message: result.reply },
+      superseded
+        ? { type: "info", message: "A newer prompt replaced this one." }
+        : { type: "success", message: "Pi Assistant responded." },
     );
   }
 
@@ -1994,18 +2523,20 @@ export async function piDurableEditorPanel(
   const event = parseInteraction(route.input);
   if (event?.type === "form_submit" && event.action_id === "collaborate_entry") {
     const instruction = cleanText(event.values.instruction, 500);
-    if (instruction && ctx.kv) {
-      const proposals = await loadProposals(ctx);
-      proposals.push({
-        proposalId: `prop_pi_${Date.now()}`,
+    if (instruction) {
+      const proposal: PendingProposal = {
+        proposalId: `prop_pi_${randomId()}`,
         model: connection.model,
         collection,
         entryId,
         summary: `${collection}/${entryId}: ${instruction}`,
         targetTool: "content:collaborate",
         createdAt: new Date().toISOString(),
+      };
+      await mutateKey<PendingProposal[]>(ctx, "pending_proposals", current => {
+        const list = Array.isArray(current) ? current : [];
+        return [...list, proposal];
       });
-      await ctx.kv.set("pending_proposals", proposals);
     }
     return {
       blocks: [

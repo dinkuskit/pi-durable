@@ -10,6 +10,16 @@ export interface Env {
   PI_WORKER_TOKEN?: string;
 }
 
+async function readJsonBody(request: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const parsed = (await request.json()) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
 export class EmDashPiDurableAgent {
   private readonly ctx: DurableObjectState;
 
@@ -28,9 +38,20 @@ export class EmDashPiDurableAgent {
         provider_id TEXT PRIMARY KEY,
         auth_type TEXT NOT NULL,
         credential_json TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        written_at INTEGER NOT NULL DEFAULT 0
       );
     `);
+    const columns = this.ctx.storage.sql.exec(`PRAGMA table_info(subscription_auth)`).toArray();
+    const hasWrittenAt = columns.some(column => {
+      if (!column || typeof column !== "object") return false;
+      return (column as { name?: unknown }).name === "written_at";
+    });
+    if (!hasWrittenAt) {
+      this.ctx.storage.sql.exec(
+        `ALTER TABLE subscription_auth ADD COLUMN written_at INTEGER NOT NULL DEFAULT 0`,
+      );
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -46,32 +67,50 @@ export class EmDashPiDurableAgent {
       });
     }
     if (request.method === "POST" && url.pathname === "/auth/store") {
-      const body = (await request.json()) as {
-        providerId?: string;
-        authType?: string;
-        credential?: unknown;
-      };
-      const providerId = body.providerId ?? "openai-codex";
-      const authType = body.authType ?? "oauth";
+      const body = await readJsonBody(request);
+      if (!body) return Response.json({ ok: false, error: "INVALID_BODY" }, { status: 400 });
+      const providerId =
+        typeof body.providerId === "string" && body.providerId.length > 0
+          ? body.providerId
+          : "openai-codex";
+      const authType =
+        typeof body.authType === "string" && body.authType.length > 0 ? body.authType : "oauth";
+      const writtenAt =
+        typeof body.writtenAt === "number" && Number.isFinite(body.writtenAt)
+          ? body.writtenAt
+          : Date.now();
+      const existing = this.ctx.storage.sql
+        .exec(`SELECT written_at FROM subscription_auth WHERE provider_id = ?`, providerId)
+        .toArray();
+      const storedRow = existing[0];
+      const storedWrittenAt =
+        storedRow && typeof storedRow === "object"
+          ? (storedRow as { written_at?: unknown }).written_at
+          : undefined;
+      if (typeof storedWrittenAt === "number" && writtenAt < storedWrittenAt) {
+        return Response.json({ ok: false, error: "STALE_CREDENTIAL" }, { status: 409 });
+      }
       this.ctx.storage.sql.exec(
-        `INSERT OR REPLACE INTO subscription_auth (provider_id, auth_type, credential_json, updated_at) VALUES (?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO subscription_auth (provider_id, auth_type, credential_json, updated_at, written_at) VALUES (?, ?, ?, ?, ?)`,
         providerId,
         authType,
         JSON.stringify(body.credential ?? {}),
         new Date().toISOString(),
+        writtenAt,
       );
       return Response.json({ ok: true, providerId, authType });
     }
     if (request.method === "POST" && url.pathname === "/turn") {
-      const body = (await request.json()) as {
-        turnId?: string;
-        model?: string;
-        prompt?: string;
-        whenBusy?: "steer";
-      };
-      const turnId = body.turnId ?? `turn_${Date.now()}`;
-      const model = body.model ?? "openai-codex/gpt-6.1-sol:high";
-      const prompt = body.prompt ?? "";
+      const body = await readJsonBody(request);
+      if (!body) return Response.json({ ok: false, error: "INVALID_BODY" }, { status: 400 });
+      const turnId =
+        typeof body.turnId === "string" && body.turnId.length > 0 ? body.turnId : `turn_${Date.now()}`;
+      const model =
+        typeof body.model === "string" && body.model.length > 0
+          ? body.model
+          : "openai-codex/gpt-6.1-sol:high";
+      const prompt = typeof body.prompt === "string" ? body.prompt : "";
+      const whenBusy = typeof body.whenBusy === "string" ? body.whenBusy : "steer";
       this.ctx.storage.sql.exec(
         `INSERT OR REPLACE INTO turns (turn_id, model, prompt, status, created_at) VALUES (?, ?, ?, 'running', ?)`,
         turnId,
@@ -83,7 +122,7 @@ export class EmDashPiDurableAgent {
         ok: true,
         turnId,
         model,
-        whenBusy: body.whenBusy ?? "steer",
+        whenBusy,
         status: "running",
       });
     }
